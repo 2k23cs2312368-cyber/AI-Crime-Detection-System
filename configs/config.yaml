@@ -20,7 +20,10 @@ video:
   ui_refresh_interval_sec: 0.25  # Minimum seconds between live Streamlit UI frame/widget updates
 
 suspicious_rules:
-  # Monitored objects from standard dataset for suspicious activity context
+  # Monitored object classes from standard COCO dataset for suspicious activity context.
+  # Note: Restricted-area entry & loitering state machines evaluate tracked 'person' detections.
+  # Set filter_to_monitored_classes: true to restrict YOLOv8 inference outputs to this list.
+  filter_to_monitored_classes: false
   monitored_classes:
     - person
     - knife
@@ -31,8 +34,8 @@ suspicious_rules:
   loitering_time_seconds: 15     # Threshold for loitering alert in seconds
 
 tracking:
-  # Multi-object tracker configuration (ByteTrack algorithm)
-  tracker_type: "bytetrack.yaml"
+  # Multi-object tracker configuration file (project-local ByteTrack YAML; falls back to Ultralytics default)
+  tracker_type: "configs/bytetrack.yaml"
   # Low-confidence floor passed to ByteTrack for second-stage occlusion association
   # (detections below the UI confidence threshold are still filtered out from counts & alerts)
   tracker_conf_thresh: 0.10

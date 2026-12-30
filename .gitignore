@@ -1,4 +1,4 @@
-# Python virtual environment
+# Python virtual environments
 venv/
 .venv/
 env/
@@ -34,13 +34,9 @@ data/sample_images/*
 Thumbs.db
 .vscode/
 .idea/
-
-# Python virtual environments
-venv/
-.venv/
+.github/modernize/
 
 # Test and tool caches
 .mypy_cache/
 .ruff_cache/
-
 .pytest_cache/

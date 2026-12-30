@@ -16,22 +16,104 @@ import atexit
 import csv
 import io
 import json
+import math
 import os
 from pathlib import Path
+import re
 import tempfile
 from typing import Any, Dict, List, Optional, Tuple
+import zipfile
 import zlib
 import cv2
 import numpy as np
 import yaml
 
 _TRACKED_TEMP_FILES: set = set()
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+
+def sanitize_fps(
+    raw_fps: Any,
+    default_fps: float = 25.0,
+    min_fps: float = 1.0,
+    max_fps: float = 240.0,
+) -> float:
+    """
+    Validates a video FPS value, falling back to default_fps for None, NaN,
+    infinite, zero, negative, or implausible container timebases.
+    """
+    try:
+        fps = float(raw_fps)
+    except (TypeError, ValueError):
+        return float(default_fps)
+
+    if not math.isfinite(fps) or fps < min_fps or fps > max_fps:
+        return float(default_fps)
+    return fps
+
+
+def validate_model_path(
+    model_path: str,
+    allowed_dir: str = "models",
+    allowed_extensions: Tuple[str, ...] = (".pt",),
+) -> Tuple[bool, Optional[Path], Optional[str]]:
+    """
+    Validates that model_path refers to an existing regular file with an
+    approved extension located inside allowed_dir (preventing path traversal,
+    arbitrary directory creation, remote auto-downloads, and untrusted loads).
+    """
+    if not isinstance(model_path, str):
+        return False, None, "Model path must be a string."
+
+    cleaned = model_path.strip()
+    if not cleaned or "\x00" in cleaned:
+        return False, None, "Model path is empty or contains invalid characters."
+
+    if "://" in cleaned:
+        return False, None, "Remote model URLs are not permitted. Use a local file in `models/`."
+
+    base_dir = Path(allowed_dir)
+    if not base_dir.is_absolute():
+        base_dir = _PROJECT_ROOT / base_dir
+    allowed_root = base_dir.resolve()
+
+    raw_path = Path(cleaned)
+    if raw_path.is_absolute():
+        candidate = raw_path.resolve()
+    else:
+        candidate = (_PROJECT_ROOT / raw_path).resolve()
+
+    try:
+        candidate.relative_to(allowed_root)
+    except ValueError:
+        return (
+            False,
+            None,
+            f"Model path must stay inside the approved directory: {allowed_root}",
+        )
+
+    allowed_exts = {ext.lower() for ext in allowed_extensions}
+    if candidate.suffix.lower() not in allowed_exts:
+        return (
+            False,
+            None,
+            f"Unsupported model file extension '{candidate.suffix}'. Allowed: {sorted(allowed_exts)}",
+        )
+
+    if not candidate.exists() or not candidate.is_file():
+        return (
+            False,
+            None,
+            f"Approved model file not found: {candidate}",
+        )
+
+    return True, candidate, None
 
 
 def resolve_device(requested_device: str = "cpu") -> str:
     """
-    Resolves computing device ('cpu' or 'cuda'), falling back safely to 'cpu'
-    when CUDA acceleration is requested on a host without an available GPU.
+    Resolves computing device ('cpu', 'cuda', or 'mps'), falling back safely
+    to 'cpu' when the requested hardware accelerator is unavailable.
     """
     req = str(requested_device or "cpu").strip().lower()
     if req == "cuda":
@@ -43,7 +125,43 @@ def resolve_device(requested_device: str = "cpu") -> str:
         except Exception:
             pass
         return "cpu"
-    return req if req in {"cpu", "mps"} else "cpu"
+    if req == "mps":
+        try:
+            import torch
+
+            mps_backend = getattr(getattr(torch, "backends", None), "mps", None)
+            if mps_backend is not None and mps_backend.is_available():
+                return "mps"
+        except Exception:
+            pass
+        return "cpu"
+    return "cpu"
+
+
+def resolve_tracker_config(tracker_type: Optional[str] = "configs/bytetrack.yaml") -> str:
+    """
+    Resolves a tracker YAML configuration path against the project root.
+    Falls back to 'bytetrack.yaml' if no valid local file exists.
+    """
+    candidate_str = str(tracker_type or "").strip()
+    if not candidate_str:
+        return "bytetrack.yaml"
+
+    candidate = Path(candidate_str)
+    if candidate.is_absolute():
+        if candidate.is_file():
+            return str(candidate.resolve())
+        return "bytetrack.yaml"
+
+    project_candidate = (_PROJECT_ROOT / candidate).resolve()
+    try:
+        project_candidate.relative_to(_PROJECT_ROOT.resolve())
+    except ValueError:
+        return "bytetrack.yaml"
+
+    if project_candidate.is_file():
+        return str(project_candidate)
+    return candidate_str
 
 
 def load_config(config_path: str = "configs/config.yaml") -> dict:
@@ -136,14 +254,16 @@ def get_video_properties(
             "Could not open video file. The file format may be unsupported or corrupted.",
         )
 
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
-    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    try:
+        total_frames = max(0, int(cap.get(cv2.CAP_PROP_FRAME_COUNT)))
+        fps = sanitize_fps(cap.get(cv2.CAP_PROP_FPS), default_fps=25.0)
+        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
 
-    # Test reading the first frame to confirm it decodes properly
-    ret, frame = cap.read()
-    cap.release()
+        # Test reading the first frame to confirm it decodes properly
+        ret, frame = cap.read()
+    finally:
+        cap.release()
 
     if not ret or frame is None or frame.size == 0:
         return (
@@ -152,7 +272,8 @@ def get_video_properties(
             "Video stream opened, but unable to decode any video frames. Check video codec.",
         )
 
-    duration_sec = round(total_frames / fps, 1) if fps > 0 else 0.0
+    raw_duration = (total_frames / fps) if fps > 0 else 0.0
+    duration_sec = round(raw_duration, 1) if math.isfinite(raw_duration) else 0.0
 
     # Calculate average brightness of sample frame (0.0 to 255.0)
     sample_brightness = float(np.mean(frame))
@@ -228,9 +349,17 @@ def sync_uploaded_video_session(
             "current_video_sig",
             "saved_video_path",
             "best_frame",
+            "best_frame_caption",
+            "preview_first_frame",
+            "preview_video_sig",
+            "alert_snapshots",
             "summary_stats",
             "event_log",
             "loitering_log",
+            "combined_event_log",
+            "is_processing",
+            "stop_requested",
+            "processing_status",
         ):
             session_state.pop(key, None)
         return None
@@ -240,13 +369,25 @@ def sync_uploaded_video_session(
         old_path = session_state.get("saved_video_path")
         if old_path:
             cleanup_temp_file(old_path)
+        saved_path = save_uploaded_video(uploaded_file)
         session_state["current_video_name"] = getattr(uploaded_file, "name", None)
-        session_state["current_video_sig"] = upload_sig
-        session_state["saved_video_path"] = save_uploaded_video(uploaded_file)
+        session_state["saved_video_path"] = saved_path
+        if saved_path is not None:
+            session_state["current_video_sig"] = upload_sig
+        else:
+            session_state.pop("current_video_sig", None)
         session_state["best_frame"] = None
+        session_state["best_frame_caption"] = None
+        session_state["preview_first_frame"] = None
+        session_state["preview_video_sig"] = None
+        session_state["alert_snapshots"] = []
         session_state["summary_stats"] = None
         session_state["event_log"] = []
         session_state["loitering_log"] = []
+        session_state["combined_event_log"] = []
+        session_state["is_processing"] = False
+        session_state["stop_requested"] = False
+        session_state["processing_status"] = None
 
     return session_state.get("saved_video_path")
 
@@ -273,6 +414,90 @@ def get_bottom_center(box: list) -> Tuple[float, float]:
     return ((x1 + x2) / 2.0, float(y2))
 
 
+def _normalize_polygon(polygon: Any) -> np.ndarray:
+    """
+    Validates and normalizes a polygon array into shape (N, 1, 2) with dtype int32.
+    Raises ValueError if fewer than 3 valid finite 2D vertices are provided.
+    """
+    try:
+        poly_arr = np.asarray(polygon, dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Polygon vertices must be numeric 2D coordinates.") from exc
+
+    if poly_arr.ndim == 3 and poly_arr.shape[1] == 1 and poly_arr.shape[2] == 2:
+        pts_2d = poly_arr.reshape((-1, 2))
+    elif poly_arr.ndim == 2 and poly_arr.shape[1] == 2:
+        pts_2d = poly_arr
+    else:
+        raise ValueError("Polygon must have shape (N, 2) or (N, 1, 2).")
+
+    if pts_2d.shape[0] < 3:
+        raise ValueError("Polygon must contain at least 3 vertices.")
+
+    if not np.all(np.isfinite(pts_2d)):
+        raise ValueError("Polygon coordinates must be finite numbers.")
+
+    return pts_2d.astype(np.int32).reshape((-1, 1, 2))
+
+
+def parse_custom_polygon(
+    polygon_str: str,
+    width: int,
+    height: int,
+    max_vertices: int = 100,
+) -> Tuple[bool, Optional[np.ndarray], Optional[str]]:
+    """
+    Strictly parses and validates a JSON string of normalized polygon vertices
+    [[x1, y1], [x2, y2], ...] with coordinates in [0.0, 1.0], converting them
+    into pixel coordinates for a (width x height) frame.
+    """
+    if not isinstance(width, int) or not isinstance(height, int) or width <= 0 or height <= 0:
+        return False, None, "Frame dimensions must be positive integers."
+
+    if not isinstance(polygon_str, str) or not polygon_str.strip():
+        return False, None, "Custom polygon input is empty."
+
+    try:
+        parsed = json.loads(polygon_str)
+    except json.JSONDecodeError as exc:
+        return False, None, f"Invalid JSON syntax ({exc.msg})."
+
+    if not isinstance(parsed, list):
+        return False, None, "Polygon must be a JSON list of [x, y] coordinate pairs."
+
+    if len(parsed) < 3:
+        return False, None, f"Polygon must have at least 3 vertices (got {len(parsed)})."
+
+    if len(parsed) > max_vertices:
+        return False, None, f"Polygon has too many vertices ({len(parsed)} > {max_vertices})."
+
+    pixel_coords: List[List[int]] = []
+    for idx, vertex in enumerate(parsed):
+        if not isinstance(vertex, (list, tuple)) or len(vertex) != 2:
+            return False, None, f"Vertex #{idx + 1} must be a [x, y] pair."
+        vx, vy = vertex
+        if (
+            isinstance(vx, bool)
+            or isinstance(vy, bool)
+            or not isinstance(vx, (int, float))
+            or not isinstance(vy, (int, float))
+        ):
+            return False, None, f"Vertex #{idx + 1} coordinates must be numeric."
+        fx, fy = float(vx), float(vy)
+        if not (math.isfinite(fx) and math.isfinite(fy)):
+            return False, None, f"Vertex #{idx + 1} contains non-finite coordinates."
+        if not (0.0 <= fx <= 1.0 and 0.0 <= fy <= 1.0):
+            return False, None, f"Vertex #{idx + 1} coordinates must be between 0.0 and 1.0."
+        pixel_coords.append([int(round(fx * width)), int(round(fy * height))])
+
+    polygon = np.array(pixel_coords, dtype=np.int32)
+    area = abs(float(cv2.contourArea(polygon.reshape((-1, 1, 2)))))
+    if area <= 0.0:
+        return False, None, "Polygon vertices are collinear or enclose zero area."
+
+    return True, polygon, None
+
+
 def is_point_in_polygon(
     point: Tuple[float, float], polygon: np.ndarray
 ) -> bool:
@@ -286,9 +511,10 @@ def is_point_in_polygon(
     Returns:
         True if point is strictly inside or on the boundary, False otherwise.
     """
-    poly_pts = np.array(polygon, dtype=np.int32)
-    if len(poly_pts.shape) == 2:
-        poly_pts = poly_pts.reshape((-1, 1, 2))
+    try:
+        poly_pts = _normalize_polygon(polygon)
+    except ValueError:
+        return False
     # cv2.pointPolygonTest: returns positive (inside), zero (on edge), negative (outside)
     dist = cv2.pointPolygonTest(
         poly_pts, (float(point[0]), float(point[1])), False
@@ -309,11 +535,13 @@ def get_point_polygon_distance(
     Returns:
         float: Positive distance if point is inside polygon,
                Negative distance if point is outside polygon,
-               Zero if point lies exactly on the boundary.
+               Zero if point lies exactly on the boundary,
+               -inf if polygon is degenerate (< 3 valid vertices).
     """
-    poly_pts = np.array(polygon, dtype=np.int32)
-    if len(poly_pts.shape) == 2:
-        poly_pts = poly_pts.reshape((-1, 1, 2))
+    try:
+        poly_pts = _normalize_polygon(polygon)
+    except ValueError:
+        return -math.inf
     return float(
         cv2.pointPolygonTest(
             poly_pts, (float(point[0]), float(point[1])), True
@@ -450,6 +678,46 @@ def scale_detections(
 
 
 
+def _draw_label_pill(
+    frame: np.ndarray,
+    text: str,
+    anchor_x: int,
+    anchor_y: int,
+    bg_color: Tuple[int, int, int],
+    text_color: Tuple[int, int, int] = (255, 255, 255),
+    font_scale: float = 0.52,
+    thickness: int = 1,
+    pad: int = 4,
+) -> None:
+    """
+    Draws text inside a high-contrast filled pill rectangle clamped within frame bounds.
+    """
+    if frame is None or not text:
+        return
+    frame_h, frame_w = frame.shape[:2]
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    (text_w, text_h), baseline = cv2.getTextSize(text, font, font_scale, thickness)
+    pill_w = text_w + pad * 2
+    pill_h = text_h + baseline + pad * 2
+
+    x1 = max(0, min(int(anchor_x), max(0, frame_w - pill_w)))
+    y2 = max(pill_h, min(int(anchor_y), max(pill_h, frame_h)))
+    y1 = max(0, y2 - pill_h)
+    x2 = min(frame_w, x1 + pill_w)
+
+    cv2.rectangle(frame, (x1, y1), (x2, y2), bg_color, -1)
+    cv2.putText(
+        frame,
+        text,
+        (x1 + pad, y2 - baseline - pad),
+        font,
+        font_scale,
+        text_color,
+        thickness,
+        cv2.LINE_AA,
+    )
+
+
 def draw_restricted_polygon(
     frame: np.ndarray,
     polygon: np.ndarray,
@@ -457,7 +725,8 @@ def draw_restricted_polygon(
     alpha: float = 0.22,
 ) -> np.ndarray:
     """
-    Renders a semi-transparent colored overlay and perimeter boundary on the frame.
+    Renders a semi-transparent colored overlay, perimeter boundary, and
+    high-contrast clamped label pill on a copy of the frame.
 
     Args:
         frame: OpenCV BGR image frame.
@@ -471,39 +740,152 @@ def draw_restricted_polygon(
     if frame is None or len(polygon) < 3:
         return frame
 
-    overlay = frame.copy()
+    annotated = frame.copy()
+    overlay = annotated.copy()
     poly_pts = np.array(polygon, dtype=np.int32).reshape((-1, 1, 2))
 
     # Alert mode: Red tones. Normal monitoring mode: Amber/Gold tones.
     fill_color = (0, 0, 200) if is_alert else (200, 160, 0)
     border_color = (0, 0, 255) if is_alert else (255, 200, 0)
+    label_bg = (0, 0, 190) if is_alert else (140, 100, 0)
 
-    # Fill polygon on overlay and blend with original
+    # Fill polygon on overlay and blend cleanly
     cv2.fillPoly(overlay, [poly_pts], fill_color)
-    cv2.addWeighted(overlay, alpha, frame, 1 - alpha, 0, frame)
+    cv2.addWeighted(overlay, alpha, annotated, 1 - alpha, 0, annotated)
 
     # Draw solid perimeter border
     cv2.polylines(
-        frame, [poly_pts], isClosed=True, color=border_color, thickness=2
+        annotated, [poly_pts], isClosed=True, color=border_color, thickness=2
     )
 
-    # Draw zone label above the first vertex
+    # Draw high-contrast clamped label pill near top-left polygon vertex
     label = "RESTRICTED AREA [ACTIVE ALERT]" if is_alert else "RESTRICTED AREA"
     first_pt = poly_pts[0][0]
-    label_x = max(int(first_pt[0]), 10)
-    label_y = max(int(first_pt[1]) - 8, 22)
-
-    cv2.putText(
-        frame,
+    _draw_label_pill(
+        annotated,
         label,
-        (label_x, label_y),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.55,
-        border_color,
-        2,
-        cv2.LINE_AA,
+        anchor_x=int(first_pt[0]),
+        anchor_y=int(first_pt[1]) - 6,
+        bg_color=label_bg,
+        text_color=(255, 255, 255),
+        font_scale=0.50,
+        thickness=1,
+        pad=4,
     )
+    return annotated
+
+
+def draw_person_tracking_overlays(
+    frame: np.ndarray,
+    detections: List[Dict[str, Any]],
+    scale_x: float = 1.0,
+    scale_y: float = 1.0,
+) -> np.ndarray:
+    """
+    Draws ground-contact markers, dwell-time pills, and loitering badges for
+    tracked person detections onto the provided BGR frame.
+    """
+    if frame is None:
+        return frame
+
+    for d in detections:
+        if d.get("label") != "person":
+            continue
+
+        is_inside = bool(d.get("is_inside_restricted", False))
+        is_loitering = bool(d.get("is_loitering", False))
+        dwell_sec = d.get("dwell_sec")
+
+        if "bottom_center" in d:
+            bc = d["bottom_center"]
+            pt_x = int(round(bc[0] * scale_x))
+            pt_y = int(round(bc[1] * scale_y))
+            if is_loitering:
+                pt_color = (255, 0, 255)
+            elif is_inside:
+                pt_color = (0, 0, 255)
+            else:
+                pt_color = (0, 255, 0)
+            cv2.circle(frame, (pt_x, pt_y), 5, pt_color, -1)
+
+            if is_inside and dwell_sec is not None:
+                try:
+                    dwell_val = max(0.0, float(dwell_sec))
+                except (TypeError, ValueError):
+                    dwell_val = None
+                if dwell_val is not None:
+                    box = d.get("box")
+                    if box is not None and len(box) == 4:
+                        anchor_x = int(round(box[0] * scale_x))
+                        anchor_y = int(round(box[3] * scale_y)) - 8
+                    else:
+                        anchor_x = pt_x - 32
+                        anchor_y = pt_y - 10
+
+                    if is_loitering:
+                        badge_text = f"LOITERING {dwell_val:.1f}s"
+                        badge_bg = (0, 0, 210)
+                    else:
+                        badge_text = f"DWELL {dwell_val:.1f}s"
+                        badge_bg = (140, 80, 0)
+
+                    _draw_label_pill(
+                        frame,
+                        badge_text,
+                        anchor_x=anchor_x,
+                        anchor_y=anchor_y,
+                        bg_color=badge_bg,
+                        text_color=(255, 255, 255),
+                        font_scale=0.45,
+                        thickness=1,
+                        pad=3,
+                    )
     return frame
+
+
+def compute_keyframe_priority(
+    detections: List[Dict[str, Any]],
+    is_zone_alert: bool = False,
+    active_loitering_ids: Optional[List[int]] = None,
+) -> Tuple[int, int, int, float]:
+    """
+    Ranks candidate keyframes so security-relevant events (loitering alerts,
+    restricted-area entries) take priority over crowded non-alert frames.
+    """
+    has_loitering = 1 if (
+        (active_loitering_ids and len(active_loitering_ids) > 0)
+        or any(bool(d.get("is_loitering", False)) for d in detections)
+    ) else 0
+    has_alert = 1 if is_zone_alert else 0
+    det_count = len(detections)
+    max_conf = max((float(d.get("confidence", 0.0)) for d in detections), default=0.0)
+    return (has_loitering, has_alert, det_count, max_conf)
+
+
+def filter_event_records(
+    events: List[Dict[str, Any]],
+    event_types: Optional[List[str]] = None,
+    track_ids: Optional[List[int]] = None,
+    min_confidence: float = 0.0,
+) -> List[Dict[str, Any]]:
+    """
+    Filters combined event-log dictionaries by event type, track ID, and minimum
+    detection confidence while preserving chronological order.
+    """
+    allowed_types = set(event_types) if event_types is not None else None
+    allowed_tids = set(track_ids) if track_ids else None
+    min_conf = float(min_confidence or 0.0)
+
+    filtered: List[Dict[str, Any]] = []
+    for ev in events:
+        if allowed_types is not None and ev.get("event_type") not in allowed_types:
+            continue
+        if allowed_tids is not None and ev.get("track_id") not in allowed_tids:
+            continue
+        if float(ev.get("confidence", 0.0)) < min_conf:
+            continue
+        filtered.append(ev)
+    return filtered
 
 
 def draw_detections(
@@ -599,17 +981,9 @@ def render_keyframe_preview(
         annotated_bgr = draw_restricted_polygon(
             annotated_bgr, draw_poly, is_alert=is_zone_alert
         )
-        for d in detections:
-            if d.get("label") == "person" and "bottom_center" in d:
-                bc = d["bottom_center"]
-                pt_x = int(round(bc[0] * scale_x))
-                pt_y = int(round(bc[1] * scale_y))
-                pt_color = (
-                    (0, 0, 255)
-                    if d.get("is_inside_restricted")
-                    else (0, 255, 0)
-                )
-                cv2.circle(annotated_bgr, (pt_x, pt_y), 5, pt_color, -1)
+        draw_person_tracking_overlays(
+            annotated_bgr, detections, scale_x=scale_x, scale_y=scale_y
+        )
 
     return cv2.cvtColor(annotated_bgr, cv2.COLOR_BGR2RGB)
 
@@ -707,24 +1081,38 @@ class RestrictedAreaTracker:
         entry_cooldown_seconds: float = 10.0,
         hysteresis_margin_px: float = 10.0,
         loitering_time_seconds: Optional[float] = None,
+        frame_skip: int = 1,
+        state_retention_frames: Optional[int] = None,
     ):
         """
         Args:
-            polygon: NumPy array or list of (x, y) vertices.
-            lost_frame_grace_period: Number of frames to preserve inside state during temporary occlusions.
+            polygon: NumPy array or list of (x, y) vertices (minimum 3 vertices).
+            lost_frame_grace_period: Number of raw video frames to preserve inside state during temporary occlusions.
             entry_cooldown_seconds: Minimum seconds before the same track ID can trigger another entry alert.
             hysteresis_margin_px: Pixel buffer around boundary to prevent edge oscillation.
             loitering_time_seconds: Optional continuous stay duration (seconds) before raising
                 a LOITERING alert. Disabled when None or <= 0.
+            frame_skip: Step size in raw video frames between processed frames. Ensures grace
+                period always spans at least one processed frame interval when frame_skip > 1.
+            state_retention_frames: Maximum inactive raw frames before expired track entries are
+                pruned from active lookup dicts to keep memory/per-frame iteration bounded.
         """
-        self.polygon = np.array(polygon, dtype=np.int32)
+        self._poly_pts = _normalize_polygon(polygon)
+        self.polygon = self._poly_pts.reshape((-1, 2))
         self.lost_frame_grace_period = max(1, int(lost_frame_grace_period))
+        self.frame_skip = max(1, int(frame_skip))
         self.entry_cooldown_seconds = max(0.0, float(entry_cooldown_seconds))
         self.hysteresis_margin_px = max(0.0, float(hysteresis_margin_px))
         self.loitering_time_seconds: Optional[float] = (
             float(loitering_time_seconds)
             if (loitering_time_seconds is not None and float(loitering_time_seconds) > 0)
             else None
+        )
+        default_retention = max(1500, self.effective_grace_period * 10)
+        self.state_retention_frames = (
+            max(self.effective_grace_period, int(state_retention_frames))
+            if state_retention_frames is not None
+            else default_retention
         )
 
         # Persistent state tracking:
@@ -754,9 +1142,39 @@ class RestrictedAreaTracker:
         self.event_log: List[Dict[str, Any]] = []
 
     def set_polygon(self, polygon: np.ndarray) -> None:
-        """Updates the restricted polygon and resets active tracking state."""
-        self.polygon = np.array(polygon, dtype=np.int32)
+        """Validates and updates the restricted polygon, resetting active tracking state."""
+        self._poly_pts = _normalize_polygon(polygon)
+        self.polygon = self._poly_pts.reshape((-1, 2))
         self.reset()
+
+    def prune_inactive_tracks(
+        self, current_frame_idx: int, current_time_sec: float
+    ) -> int:
+        """
+        Prunes departed, expired track entries from active per-frame dicts
+        (is_inside, last_seen_frame, last_alert_time) so memory and per-frame
+        loop cost remain bounded on long streams without losing unique counts.
+        """
+        pruned = 0
+        for tid in list(self.is_inside.keys()):
+            if self.is_inside.get(tid, False):
+                continue
+            last_seen = self.last_seen_frame.get(tid, current_frame_idx)
+            if (current_frame_idx - last_seen) > self.state_retention_frames:
+                self.is_inside.pop(tid, None)
+                self.last_seen_frame.pop(tid, None)
+                self._clear_stay_state(tid)
+                pruned += 1
+
+        for tid in list(self.last_alert_time.keys()):
+            if self.is_inside.get(tid, False):
+                continue
+            last_alert = self.last_alert_time[tid]
+            if (current_time_sec - last_alert) > self.entry_cooldown_seconds:
+                self.last_alert_time.pop(tid, None)
+                pruned += 1
+
+        return pruned
 
     def _clear_stay_state(self, track_id: int) -> None:
         """Clears per-visit loitering timer and stay flags when a person leaves."""
@@ -764,6 +1182,11 @@ class RestrictedAreaTracker:
         self.current_dwell_sec.pop(track_id, None)
         self.active_loitering_ids.discard(track_id)
         self.loitered_current_stay.discard(track_id)
+
+    @property
+    def effective_grace_period(self) -> int:
+        """Returns the effective grace period in raw video frames (at least one frame_skip)."""
+        return max(self.lost_frame_grace_period, self.frame_skip)
 
     @property
     def unique_entrants_count(self) -> int:
@@ -821,7 +1244,8 @@ class RestrictedAreaTracker:
                 - is_any_person_inside: True if one or more people are currently in the zone.
                 - current_inside_ids: List of track IDs currently inside the zone.
         """
-        raw_time_sec = (frame_idx / fps) if fps > 0 else 0.0
+        safe_fps = sanitize_fps(fps, default_fps=25.0)
+        raw_time_sec = (frame_idx / safe_fps) if safe_fps > 0 else 0.0
         time_sec = round(raw_time_sec, 1)
         minutes = int(time_sec // 60)
         seconds = int(time_sec % 60)
@@ -848,8 +1272,14 @@ class RestrictedAreaTracker:
                 round(bottom_center[1], 1),
             ]
 
-            # Calculate signed distance to polygon boundary (positive=inside, negative=outside)
-            dist = get_point_polygon_distance(bottom_center, self.polygon)
+            # Calculate signed distance using pre-normalized polygon (positive=inside)
+            dist = float(
+                cv2.pointPolygonTest(
+                    self._poly_pts,
+                    (float(bottom_center[0]), float(bottom_center[1])),
+                    True,
+                )
+            )
 
             track_id = d.get("track_id")
             conf = d.get("confidence", 0.0)
@@ -949,11 +1379,14 @@ class RestrictedAreaTracker:
 
         # Temporal Grace Period:
         # Preserve 'inside' status & loitering timer for tracks not detected in this frame
-        # as long as the elapsed missing frames <= lost_frame_grace_period
+        # as long as the elapsed missing raw frames <= effective_grace_period
+        # (max of lost_frame_grace_period and frame_skip so frame skipping never drops
+        # a track after a single missed processed frame).
+        grace_limit = self.effective_grace_period
         for tid, inside in list(self.is_inside.items()):
             if inside and tid not in detected_person_tids:
                 frames_missing = frame_idx - self.last_seen_frame.get(tid, frame_idx)
-                if frames_missing > self.lost_frame_grace_period:
+                if frames_missing > grace_limit:
                     # Grace period expired; person has departed or remained occluded too long
                     self.is_inside[tid] = False
                     self._clear_stay_state(tid)
@@ -965,6 +1398,9 @@ class RestrictedAreaTracker:
         # Gather active inside track IDs
         active_inside_ids = [tid for tid, inside in self.is_inside.items() if inside]
         self.inside_track_ids = set(active_inside_ids)
+
+        # Periodically prune departed inactive tracks to keep state dicts bounded
+        self.prune_inactive_tracks(frame_idx, time_sec)
 
         is_any_inside = len(active_inside_ids) > 0
         return new_alerts, is_any_inside, sorted(active_inside_ids)
@@ -987,9 +1423,66 @@ class RestrictedAreaTracker:
         self.event_log.clear()
 
 
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def sanitize_csv_cell(value: Any) -> Any:
+    """
+    Neutralizes potential spreadsheet formula injection (CWE-1236) on string
+    values while leaving numeric types untouched.
+    """
+    if isinstance(value, str) and value:
+        stripped = value.lstrip(" ")
+        if value[0] in _CSV_FORMULA_PREFIXES or (
+            stripped and stripped[0] in _CSV_FORMULA_PREFIXES
+        ):
+            return "'" + value
+    return value
+
+
+def sanitize_download_stem(
+    filename: Optional[str], default: str = "event_log", max_length: int = 80
+) -> str:
+    """
+    Produces a safe filename stem from a user-supplied upload filename for
+    browser download headers.
+    """
+    raw_stem = Path(filename or "").stem
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_stem).strip("._-")
+    if not cleaned:
+        return default
+    return cleaned[:max_length]
+
+
+def _sanitize_for_json(value: Any) -> Any:
+    """
+    Recursively converts NumPy scalars/arrays, Paths, and non-finite floats
+    into strict RFC-8259 JSON-serializable Python values.
+    """
+    if isinstance(value, dict):
+        return {str(k): _sanitize_for_json(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [_sanitize_for_json(item) for item in value]
+    if isinstance(value, np.integer):
+        return int(value)
+    if isinstance(value, np.floating):
+        fval = float(value)
+        return fval if math.isfinite(fval) else None
+    if isinstance(value, np.bool_):
+        return bool(value)
+    if isinstance(value, np.ndarray):
+        return _sanitize_for_json(value.tolist())
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, Path):
+        return str(value)
+    return value
+
+
 def export_event_log_csv(events: List[Dict[str, Any]]) -> str:
     """
-    Serializes restricted-area and loitering event dictionaries to an RFC-4180 CSV string.
+    Serializes restricted-area and loitering event dictionaries to an RFC-4180 CSV string
+    with spreadsheet formula-injection neutralization (CWE-1236).
     """
     fieldnames = [
         "event_type",
@@ -1007,16 +1500,185 @@ def export_event_log_csv(events: List[Dict[str, Any]]) -> str:
     for ev in events:
         writer.writerow(
             {
-                "event_type": ev.get("event_type", ""),
-                "track_id": ev.get("track_id", ""),
-                "timestamp": ev.get("timestamp", ""),
-                "frame": ev.get("frame", ""),
-                "time_sec": ev.get("time_sec", ""),
-                "confidence": ev.get("confidence", ""),
-                "dwell_sec": ev.get("dwell_sec", ""),
-                "message": ev.get("message", ""),
+                "event_type": sanitize_csv_cell(ev.get("event_type", "")),
+                "track_id": sanitize_csv_cell(ev.get("track_id", "")),
+                "timestamp": sanitize_csv_cell(ev.get("timestamp", "")),
+                "frame": sanitize_csv_cell(ev.get("frame", "")),
+                "time_sec": sanitize_csv_cell(ev.get("time_sec", "")),
+                "confidence": sanitize_csv_cell(ev.get("confidence", "")),
+                "dwell_sec": sanitize_csv_cell(ev.get("dwell_sec", "")),
+                "message": sanitize_csv_cell(ev.get("message", "")),
             }
         )
+    return buf.getvalue()
+
+
+MAX_ALERT_SNAPSHOTS = 10
+
+
+def build_snapshot_filename(
+    event: Optional[Dict[str, Any]],
+    index: Optional[int] = None,
+    ext: str = "png",
+) -> str:
+    """
+    Constructs a sanitized, descriptive snapshot filename containing alert type,
+    timestamp, and tracking ID whenever available.
+    """
+    ev = event if isinstance(event, dict) else {}
+    raw_type = str(ev.get("event_type") or "alert").strip().lower()
+    safe_type = re.sub(r"[^a-z0-9_]+", "_", raw_type).strip("_") or "alert"
+
+    raw_ts = str(ev.get("timestamp") or "00-00").strip().replace(":", "-")
+    safe_ts = re.sub(r"[^0-9-]+", "", raw_ts).strip("-") or "00-00"
+
+    tid = ev.get("track_id")
+    tid_part = f"_id{re.sub(r'[^A-Za-z0-9]+', '', str(tid))}" if tid is not None else ""
+
+    prefix = f"{int(index):02d}_" if (index is not None and int(index) > 0) else ""
+    safe_ext = re.sub(r"[^a-z0-9]+", "", str(ext or "png").lower()) or "png"
+    return f"{prefix}{safe_type}_{safe_ts}{tid_part}.{safe_ext}"
+
+
+def encode_frame_jpeg(
+    frame_rgb: Optional[np.ndarray],
+    quality: int = 85,
+) -> Optional[bytes]:
+    """
+    Compresses an RGB (or grayscale) NumPy image frame into JPEG bytes for
+    memory-efficient session storage. Returns None for missing/invalid frames.
+    """
+    if (
+        frame_rgb is None
+        or not isinstance(frame_rgb, np.ndarray)
+        or frame_rgb.size == 0
+        or frame_rgb.ndim not in (2, 3)
+    ):
+        return None
+
+    try:
+        img = frame_rgb
+        if img.dtype != np.uint8:
+            img = np.clip(img, 0, 255).astype(np.uint8)
+        if img.ndim == 3:
+            if img.shape[2] == 3:
+                bgr = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
+            elif img.shape[2] == 4:
+                bgr = cv2.cvtColor(img, cv2.COLOR_RGBA2BGR)
+            else:
+                return None
+        else:
+            bgr = img
+
+        q = max(1, min(100, int(quality)))
+        ok, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), q])
+        if not ok or buf is None:
+            return None
+        return buf.tobytes()
+    except Exception:
+        return None
+
+
+def jpeg_bytes_to_png_bytes(jpeg_bytes: Optional[bytes]) -> Optional[bytes]:
+    """
+    Decodes stored JPEG bytes and converts them to PNG bytes for download.
+    Returns None cleanly for missing, empty, or corrupted inputs.
+    """
+    if not jpeg_bytes or not isinstance(jpeg_bytes, (bytes, bytearray)):
+        return None
+    try:
+        arr = np.frombuffer(jpeg_bytes, dtype=np.uint8)
+        if arr.size == 0:
+            return None
+        bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if bgr is None or bgr.size == 0:
+            return None
+        ok, png_buf = cv2.imencode(".png", bgr)
+        if not ok or png_buf is None:
+            return None
+        return png_buf.tobytes()
+    except Exception:
+        return None
+
+
+def append_alert_snapshot(
+    snapshots: List[Dict[str, Any]],
+    event: Dict[str, Any],
+    frame_rgb: Optional[np.ndarray],
+    max_snapshots: int = MAX_ALERT_SNAPSHOTS,
+    jpeg_quality: int = 85,
+) -> bool:
+    """
+    Stores a JPEG-compressed snapshot associated with an actual alert event,
+    enforcing the maximum snapshot cap (default 10) to bound session memory.
+    """
+    if not isinstance(snapshots, list) or not isinstance(event, dict):
+        return False
+    cap = max(0, int(max_snapshots))
+    if len(snapshots) >= cap:
+        return False
+
+    jpeg_data = encode_frame_jpeg(frame_rgb, quality=jpeg_quality)
+    if jpeg_data is None:
+        return False
+
+    snap_index = len(snapshots) + 1
+    snapshots.append(
+        {
+            "event_type": event.get("event_type", "ALERT"),
+            "timestamp": event.get("timestamp", "00:00"),
+            "frame": event.get("frame", 0),
+            "track_id": event.get("track_id"),
+            "confidence": event.get("confidence", 0.0),
+            "dwell_sec": event.get("dwell_sec"),
+            "message": event.get("message", ""),
+            "jpeg_bytes": jpeg_data,
+            "filename": build_snapshot_filename(event, index=snap_index, ext="png"),
+        }
+    )
+    return True
+
+
+def build_snapshots_zip(
+    snapshots: Optional[List[Dict[str, Any]]],
+) -> Optional[bytes]:
+    """
+    Packages valid stored alert snapshots as PNG images inside an in-memory ZIP
+    archive. Returns None if empty or no valid snapshots can be encoded.
+    """
+    if not snapshots:
+        return None
+
+    buf = io.BytesIO()
+    used_names: set = set()
+    written = 0
+
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for idx, snap in enumerate(snapshots, start=1):
+            if not isinstance(snap, dict):
+                continue
+            png_data = jpeg_bytes_to_png_bytes(snap.get("jpeg_bytes"))
+            if png_data is None:
+                continue
+
+            base_name = snap.get("filename") or build_snapshot_filename(
+                snap, index=idx, ext="png"
+            )
+            if not base_name.lower().endswith(".png"):
+                base_name = f"{Path(base_name).stem}.png"
+            # Avoid duplicate archive member names
+            arc_name = base_name
+            suffix_num = 1
+            while arc_name in used_names:
+                stem = Path(base_name).stem
+                arc_name = f"{stem}_{suffix_num}.png"
+                suffix_num += 1
+            used_names.add(arc_name)
+            zf.writestr(arc_name, png_data)
+            written += 1
+
+    if written == 0:
+        return None
     return buf.getvalue()
 
 
@@ -1025,11 +1687,14 @@ def export_event_log_json(
     metadata: Optional[Dict[str, Any]] = None,
 ) -> str:
     """
-    Serializes restricted-area and loitering event records and optional metadata to JSON.
+    Serializes restricted-area and loitering event records and optional metadata
+    to strict RFC-8259 JSON (handling NumPy scalars and non-finite floats safely).
     """
-    payload = {
-        "metadata": metadata or {},
-        "total_events": len(events),
-        "events": events,
-    }
-    return json.dumps(payload, indent=2)
+    payload = _sanitize_for_json(
+        {
+            "metadata": metadata or {},
+            "total_events": len(events),
+            "events": events,
+        }
+    )
+    return json.dumps(payload, indent=2, allow_nan=False)

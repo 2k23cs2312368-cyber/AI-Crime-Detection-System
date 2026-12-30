@@ -11,7 +11,8 @@ import sys
 from pathlib import Path
 import unittest
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PROJECT_ROOT))
 
 import numpy as np
 import streamlit as st
@@ -101,7 +102,7 @@ class TestTempVideoCleanup(unittest.TestCase):
 class TestYOLOCacheOptimization(unittest.TestCase):
     def test_get_cached_detector_excludes_conf_from_cache_key(self):
         """Verify app.py's get_cached_detector signature does not include conf."""
-        app_src = Path("app.py").read_text(encoding="utf-8")
+        app_src = (PROJECT_ROOT / "app.py").read_text(encoding="utf-8")
         tree = ast.parse(app_src)
         fn_node = next(
             (n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "get_cached_detector"),
@@ -111,6 +112,7 @@ class TestYOLOCacheOptimization(unittest.TestCase):
         arg_names = [a.arg for a in fn_node.args.args]
         self.assertEqual(arg_names, ["weights_path", "device", "tracker_conf"])
         self.assertNotIn("conf", arg_names)
+        self.assertNotIn("conf_thresh", arg_names)
 
     def test_changing_conf_threshold_does_not_reload_weights(self):
         """Changing runtime confidence threshold reuses cached detector without reloading."""
@@ -147,13 +149,38 @@ class TestYOLOCacheOptimization(unittest.TestCase):
 
 class TestBlackFrameOptimization(unittest.TestCase):
     def test_black_frame_check_occurs_after_frame_skip(self):
-        """Verify black-frame inspection in app.py is placed after the frame_skip gate."""
-        app_src = Path("app.py").read_text(encoding="utf-8")
-        skip_pos = app_src.index("if frame_count % frame_skip != 0:")
-        black_pos = app_src.index("if frame.max() == 0:")
-        processed_pos = app_src.index("processed_count += 1")
-        self.assertGreater(black_pos, skip_pos)
-        self.assertGreater(black_pos, processed_pos)
+        """Verify black-frame check appears after frame_skip gate & processed_count increment via AST."""
+        app_src = (PROJECT_ROOT / "app.py").read_text(encoding="utf-8")
+        tree = ast.parse(app_src)
+
+        while_nodes = [
+            node for node in ast.walk(tree) if isinstance(node, ast.While)
+        ]
+        self.assertTrue(while_nodes, "Expected main frame processing while loop in app.py")
+
+        body_stmts = while_nodes[0].body
+        skip_idx = None
+        processed_idx = None
+        black_idx = None
+
+        for idx, stmt in enumerate(body_stmts):
+            src_seg = ast.unparse(stmt)
+            if (
+                isinstance(stmt, ast.If)
+                and "frame_count % frame_skip != 0" in src_seg
+                and any(isinstance(s, ast.Continue) for s in stmt.body)
+            ):
+                skip_idx = idx
+            elif isinstance(stmt, ast.AugAssign) and "processed_count += 1" in src_seg:
+                processed_idx = idx
+            elif isinstance(stmt, ast.If) and "frame.max() == 0" in src_seg:
+                black_idx = idx
+
+        self.assertIsNotNone(skip_idx, "frame_skip continue gate not found in while loop")
+        self.assertIsNotNone(processed_idx, "processed_count += 1 not found in while loop")
+        self.assertIsNotNone(black_idx, "frame.max() == 0 check not found in while loop")
+        self.assertGreater(processed_idx, skip_idx)
+        self.assertGreater(black_idx, processed_idx)
 
 
 class _StubModel:
@@ -169,7 +196,7 @@ class _StubModel:
 
 class TestMilestone3ConfigAndResize(unittest.TestCase):
     def test_config_fields_and_iou_passthrough(self):
-        cfg = load_config("configs/config.yaml")
+        cfg = load_config(str(PROJECT_ROOT / "configs" / "config.yaml"))
         self.assertIn("system", cfg)
         self.assertIn("video", cfg)
         self.assertIn("suspicious_rules", cfg)

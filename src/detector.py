@@ -12,9 +12,13 @@ Ethical & Technical Scope:
 - Restricted-area monitoring is an automated spatial heuristic, not a crime verdict.
 """
 
+import copy
+import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from ultralytics import YOLO
+
+logger = logging.getLogger(__name__)
 
 
 class ActivityDetector:
@@ -27,6 +31,9 @@ class ActivityDetector:
         device: str = "cpu",
         tracker_conf_thresh: float = 0.10,
         iou_thresh: float = 0.45,
+        tracker_config: str = "bytetrack.yaml",
+        monitored_classes: Optional[List[str]] = None,
+        filter_to_monitored_classes: bool = False,
     ):
         """
         Initializes the detector with model configuration.
@@ -34,54 +41,166 @@ class ActivityDetector:
         Args:
             model_path: Path to the YOLOv8 .pt weights file.
             conf_thresh: Minimum confidence score (0.0 to 1.0) to register a detection.
-            device: Computing device ('cpu' or 'cuda').
+            device: Computing device ('cpu', 'cuda', or 'mps').
             tracker_conf_thresh: Low-confidence floor passed to ByteTrack so occluded
                 tracks can be associated without leaking unapproved boxes to outputs.
             iou_thresh: IoU threshold for Non-Maximum Suppression.
+            tracker_config: Path or Ultralytics name for the tracker YAML config.
+            monitored_classes: Optional list of class names from config.yaml.
+            filter_to_monitored_classes: When True and monitored_classes is non-empty,
+                restricts inference outputs to those class IDs.
         """
         self.model_path = model_path
         self.conf_thresh = conf_thresh
         self.device = device
         self.tracker_conf_thresh = max(0.01, min(1.0, float(tracker_conf_thresh)))
         self.iou_thresh = max(0.05, min(1.0, float(iou_thresh)))
+        self.tracker_config = str(tracker_config or "bytetrack.yaml").strip() or "bytetrack.yaml"
+        self.monitored_classes: Optional[List[str]] = (
+            [str(c).strip().lower() for c in monitored_classes if str(c).strip()]
+            if monitored_classes
+            else None
+        )
+        self.filter_to_monitored_classes = bool(filter_to_monitored_classes)
         self.model: Optional[YOLO] = None
         self.class_names: Dict[int, str] = {}
         self.last_filtered_result: Any = None
+        self.load_error: Optional[str] = None
 
-    def load_model(self) -> Tuple[bool, str]:
+    def load_model(self, allowed_dir: str = "models") -> Tuple[bool, str]:
         """
-        Loads the YOLOv8 model weights into memory.
+        Loads the YOLOv8 model weights into memory after validating that the
+        requested path resolves inside the approved model directory.
+
+        Args:
+            allowed_dir: Directory containing approved model weights.
 
         Returns:
             tuple: (success: bool, message: str)
         """
-        try:
-            model_file = Path(self.model_path)
-            model_file.parent.mkdir(parents=True, exist_ok=True)
+        from src.utils import validate_model_path
 
-            self.model = YOLO(str(model_file))
+        is_valid, validated_path, error_msg = validate_model_path(
+            self.model_path, allowed_dir=allowed_dir
+        )
+        if not is_valid or validated_path is None:
+            self.model = None
+            self.load_error = error_msg or "Invalid model path."
+            return False, f"Failed to load YOLOv8 model: {self.load_error}"
+
+        try:
+            self.model = YOLO(str(validated_path))
+            # Fuse Conv+BN layers once on the base model so shared weights stay
+            # read-only when cloned across concurrent sessions.
+            if hasattr(self.model, "fuse"):
+                try:
+                    self.model.fuse()
+                except Exception as fuse_err:
+                    logger.warning("Skipping model.fuse() during load: %s", fuse_err)
             self.class_names = (
-                self.model.names if hasattr(self.model, "names") else {}
+                dict(self.model.names) if hasattr(self.model, "names") else {}
             )
-            return True, f"Model successfully loaded from {self.model_path}"
+            self.load_error = None
+            return True, f"Model successfully loaded from {validated_path}"
         except Exception as e:
             self.model = None
+            self.load_error = str(e)
             return False, f"Failed to load YOLOv8 model: {str(e)}"
+
+    def clone_for_session(self) -> "ActivityDetector":
+        """
+        Creates an isolated per-session ActivityDetector that shares read-only
+        loaded weights while owning independent mutable configuration, tracker
+        state, predictor instances, and last_filtered_result.
+        """
+        cloned = ActivityDetector(
+            model_path=self.model_path,
+            conf_thresh=self.conf_thresh,
+            device=self.device,
+            tracker_conf_thresh=self.tracker_conf_thresh,
+            iou_thresh=self.iou_thresh,
+            tracker_config=self.tracker_config,
+            monitored_classes=list(self.monitored_classes) if self.monitored_classes else None,
+            filter_to_monitored_classes=self.filter_to_monitored_classes,
+        )
+        cloned.class_names = dict(self.class_names)
+        cloned.last_filtered_result = None
+        cloned.load_error = self.load_error
+
+        if self.model is not None:
+            if isinstance(self.model, YOLO):
+                model_copy = copy.copy(self.model)
+                model_copy.predictor = None
+                if hasattr(self.model, "overrides") and isinstance(
+                    self.model.overrides, dict
+                ):
+                    model_copy.overrides = dict(self.model.overrides)
+                try:
+                    from ultralytics.utils import callbacks as ul_callbacks
+
+                    model_copy.callbacks = ul_callbacks.get_default_callbacks()
+                except Exception as cb_err:
+                    logger.warning(
+                        "Failed to clone default Ultralytics callbacks: %s", cb_err
+                    )
+                cloned.model = model_copy
+            else:
+                cloned.model = self.model
+
+        return cloned
 
     def reset_tracker(self) -> None:
         """
         Resets the internal ByteTrack tracker state so that tracking IDs restart
         cleanly from 1 when starting a new video stream.
         """
-        if self.model is not None:
-            try:
-                if (
-                    hasattr(self.model, "predictor")
-                    and self.model.predictor is not None
-                ):
-                    self.model.predictor.trackers = []
-            except Exception:
-                pass
+        self.last_filtered_result = None
+        if self.model is None:
+            return
+
+        predictor = getattr(self.model, "predictor", None)
+        if predictor is None:
+            return
+
+        needs_global_reset = False
+        try:
+            trackers = getattr(predictor, "trackers", None) or []
+            for tracker in trackers:
+                if hasattr(tracker, "reset") and callable(tracker.reset):
+                    tracker.reset()
+                elif hasattr(tracker, "reset_id") and callable(tracker.reset_id):
+                    tracker.reset_id()
+                else:
+                    needs_global_reset = True
+
+            predictor.trackers = []
+            if hasattr(predictor, "vid_path"):
+                predictor.vid_path = []
+
+            # Fallback only for older Ultralytics versions lacking per-tracker IDs.
+            if needs_global_reset:
+                try:
+                    from ultralytics.trackers.basetrack import BaseTrack
+
+                    BaseTrack.reset_id()
+                except Exception as bt_err:
+                    logger.warning(
+                        "Unable to reset BaseTrack global ID counter: %s", bt_err
+                    )
+        except Exception as err:
+            logger.warning("Failed to reset tracker state cleanly: %s", err)
+
+    def _resolve_monitored_class_ids(self) -> Optional[List[int]]:
+        """Maps configured monitored_classes names to model class IDs when filtering is enabled."""
+        if not self.filter_to_monitored_classes or not self.monitored_classes:
+            return None
+        allowed = set(self.monitored_classes)
+        class_ids = [
+            int(cid)
+            for cid, name in self.class_names.items()
+            if str(name).strip().lower() in allowed
+        ]
+        return class_ids if class_ids else None
 
     def detect_frame(
         self, frame, enable_tracking: bool = False, render: bool = True
@@ -119,26 +238,30 @@ class ActivityDetector:
             return frame, detections, class_counts
 
         # Execute tracking or standard detection based on mode
+        class_ids = self._resolve_monitored_class_ids()
+        common_kwargs: Dict[str, Any] = {
+            "source": frame,
+            "iou": self.iou_thresh,
+            "device": self.device,
+            "verbose": False,
+        }
+        if class_ids is not None:
+            common_kwargs["classes"] = class_ids
+
         if enable_tracking:
             # Feed low-confidence candidates to ByteTrack so second-stage association
             # can preserve track continuity during partial occlusions.
             tracker_conf = min(float(self.conf_thresh), self.tracker_conf_thresh)
             results = self.model.track(
-                source=frame,
                 persist=True,
-                tracker="bytetrack.yaml",
+                tracker=self.tracker_config,
                 conf=tracker_conf,
-                iou=self.iou_thresh,
-                device=self.device,
-                verbose=False,
+                **common_kwargs,
             )
         else:
             results = self.model.predict(
-                source=frame,
                 conf=self.conf_thresh,
-                iou=self.iou_thresh,
-                device=self.device,
-                verbose=False,
+                **common_kwargs,
             )
 
         if not results:

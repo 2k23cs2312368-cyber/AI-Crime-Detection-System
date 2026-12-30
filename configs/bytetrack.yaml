@@ -1,0 +1,14 @@
+# ==========================================
+# Local ByteTrack Tracker Configuration
+# ==========================================
+# Matches Ultralytics ByteTrack defaults while keeping tracking parameters
+# version-controlled inside this repository for reproducible behavior.
+# Docs: https://docs.ultralytics.com/modes/track
+
+tracker_type: bytetrack    # Tracker backend (ByteTrack)
+track_high_thresh: 0.25    # First-stage match threshold; raise for cleaner tracks
+track_low_thresh: 0.1      # Second-stage threshold for low-score occlusion matches
+new_track_thresh: 0.25     # Minimum confidence to start a new track
+track_buffer: 30           # Frames to keep lost tracks alive before removal
+match_thresh: 0.8          # Association similarity threshold (IoU/cost)
+fuse_score: True           # Fuse detection score with motion/IoU for matching

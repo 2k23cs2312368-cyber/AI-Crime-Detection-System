@@ -1,17 +1,20 @@
 # ==========================================
 # Core Computer Vision & Deep Learning
 # ==========================================
-ultralytics>=8.1.0       # Ultralytics YOLOv8 library for object detection
-opencv-python>=4.8.0     # OpenCV for video decoding, frame manipulation, and drawing
-numpy>=1.24.0            # Array operations for video frames
-Pillow>=10.0.0           # Image loading and format conversion
+ultralytics>=8.1.0,<9.0.0      # Ultralytics YOLOv8 library for object detection
+opencv-python>=4.8.0,<6.0.0    # OpenCV for video decoding, frame manipulation, and drawing
+numpy>=1.24.0,<3.0.0           # Array operations for video frames
+Pillow>=10.0.0,<14.0.0         # Image loading and format conversion
+torch>=2.0.0,<3.0.0            # PyTorch backend (used by YOLOv8 and device checks)
+lap>=0.5.0,<1.0.0              # Linear assignment solver used by ByteTrack
 
 # ==========================================
-# Web Application & User Interface
+# Web Application & Data Display
 # ==========================================
-streamlit>=1.32.0        # Interactive dashboard for video analysis and controls
+streamlit>=1.32.0,<2.0.0       # Interactive dashboard for video analysis and controls
+pandas>=2.0.0,<4.0.0           # Tabular formatting for event log display
 
 # ==========================================
 # Configuration & Utilities
 # ==========================================
-PyYAML>=6.0.1            # Clean configuration file reader
+PyYAML>=6.0.1,<7.0.0           # Clean configuration file reader
