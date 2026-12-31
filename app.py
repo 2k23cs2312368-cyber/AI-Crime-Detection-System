@@ -27,6 +27,7 @@ from src.utils import (
     RestrictedAreaTracker,
     append_alert_snapshot,
     build_snapshots_zip,
+    can_store_alert_snapshot,
     compute_keyframe_priority,
     draw_person_tracking_overlays,
     draw_restricted_polygon,
@@ -45,6 +46,7 @@ from src.utils import (
     sanitize_download_stem,
     scale_detections,
     scale_polygon,
+    select_eligible_alert_snapshots,
     should_render_ui_frame,
     sync_uploaded_video_session,
     validate_model_path,
@@ -707,11 +709,16 @@ else:
                                 for la in new_loitering:
                                     recent_alerts.append(la["message"])
 
-                                # Capture JPEG-compressed snapshots only for actual alert events
-                                if (
-                                    frame_alert_events
-                                    and len(alert_snapshots) < MAX_ALERT_SNAPSHOTS
-                                ):
+                                # Capture JPEG-compressed snapshots for eligible alert events,
+                                # simulating sequential capacity/eviction so higher-priority
+                                # LOITERING events consume limited eviction slots cleanly.
+                                eligible_snapshot_events = select_eligible_alert_snapshots(
+                                    alert_snapshots,
+                                    frame_alert_events,
+                                    max_snapshots=MAX_ALERT_SNAPSHOTS,
+                                    prioritize_loitering=True,
+                                )
+                                if eligible_snapshot_events:
                                     alert_rgb = render_keyframe_preview(
                                         frame_bgr=infer_frame,
                                         detections=detections,
@@ -723,14 +730,20 @@ else:
                                         coord_height=height,
                                     )
                                     if alert_rgb is not None:
-                                        for ev in frame_alert_events:
-                                            if len(alert_snapshots) >= MAX_ALERT_SNAPSHOTS:
-                                                break
+                                        for ev in eligible_snapshot_events:
+                                            if not can_store_alert_snapshot(
+                                                alert_snapshots,
+                                                ev,
+                                                max_snapshots=MAX_ALERT_SNAPSHOTS,
+                                                prioritize_loitering=True,
+                                            ):
+                                                continue
                                             append_alert_snapshot(
                                                 alert_snapshots,
                                                 ev,
                                                 alert_rgb,
                                                 max_snapshots=MAX_ALERT_SNAPSHOTS,
+                                                prioritize_loitering=True,
                                             )
 
                             # Render overlay & video preview only when UI refresh interval is met

@@ -1514,6 +1514,170 @@ def export_event_log_csv(events: List[Dict[str, Any]]) -> str:
 
 
 MAX_ALERT_SNAPSHOTS = 10
+ALERT_SNAPSHOT_PRIORITY: Dict[str, int] = {
+    "LOITERING": 2,
+    "RESTRICTED_ENTRY": 1,
+}
+
+
+def get_alert_snapshot_priority(event: Optional[Dict[str, Any]]) -> int:
+    """
+    Returns numeric snapshot-retention priority for an alert event dict.
+    LOITERING (2) > RESTRICTED_ENTRY (1) > other/unknown (0).
+    """
+    if not isinstance(event, dict):
+        return 0
+    event_type = str(event.get("event_type", "")).strip().upper()
+    return ALERT_SNAPSHOT_PRIORITY.get(event_type, 0)
+
+
+def _snapshot_dedup_key(event: Dict[str, Any]) -> Tuple[str, Any, Any, str]:
+    """Builds a deduplication key for an alert snapshot event."""
+    return (
+        str(event.get("event_type", "ALERT")).strip().upper(),
+        event.get("frame"),
+        event.get("track_id"),
+        str(event.get("timestamp", "00:00")),
+    )
+
+
+def _is_duplicate_snapshot(
+    snapshots: List[Dict[str, Any]],
+    event: Dict[str, Any],
+) -> bool:
+    """Checks whether an identical alert snapshot event is already stored."""
+    if event.get("frame") is None or event.get("track_id") is None:
+        return False
+    target_key = _snapshot_dedup_key(event)
+    for snap in snapshots:
+        if isinstance(snap, dict) and _snapshot_dedup_key(snap) == target_key:
+            return True
+    return False
+
+
+def _next_snapshot_index(snapshots: List[Dict[str, Any]]) -> int:
+    """
+    Returns a monotonically increasing 1-based filename index so post-eviction
+    snapshots keep unique, non-colliding filenames.
+    """
+    max_index = len(snapshots)
+    for snap in snapshots:
+        if not isinstance(snap, dict):
+            continue
+        fname = str(snap.get("filename", ""))
+        prefix = fname.split("_", 1)[0]
+        if prefix.isdigit():
+            max_index = max(max_index, int(prefix))
+    return max_index + 1
+
+
+def _find_eviction_candidate_index(
+    snapshots: List[Dict[str, Any]],
+    incoming_priority: int,
+) -> Optional[int]:
+    """
+    Finds the oldest stored snapshot whose priority is strictly lower than
+    incoming_priority. Returns None if no lower-priority snapshot exists.
+    """
+    lowest_idx: Optional[int] = None
+    lowest_priority: Optional[int] = None
+    for idx, snap in enumerate(snapshots):
+        snap_priority = get_alert_snapshot_priority(snap)
+        if snap_priority >= incoming_priority:
+            continue
+        if lowest_priority is None or snap_priority < lowest_priority:
+            lowest_priority = snap_priority
+            lowest_idx = idx
+    return lowest_idx
+
+
+def can_store_alert_snapshot(
+    snapshots: List[Dict[str, Any]],
+    event: Optional[Dict[str, Any]],
+    max_snapshots: int = MAX_ALERT_SNAPSHOTS,
+    prioritize_loitering: bool = False,
+) -> bool:
+    """
+    Reports whether append_alert_snapshot would store `event` given current
+    `snapshots` capacity and priority retention rules (excluding frame encoding).
+    """
+    if not isinstance(snapshots, list) or not isinstance(event, dict):
+        return False
+    cap = max(0, int(max_snapshots))
+    if cap <= 0:
+        return False
+    if prioritize_loitering and _is_duplicate_snapshot(snapshots, event):
+        return False
+    if len(snapshots) < cap:
+        return True
+    if not prioritize_loitering:
+        return False
+    incoming_priority = get_alert_snapshot_priority(event)
+    return _find_eviction_candidate_index(snapshots, incoming_priority) is not None
+
+
+def select_eligible_alert_snapshots(
+    snapshots: List[Dict[str, Any]],
+    events: Optional[List[Dict[str, Any]]],
+    max_snapshots: int = MAX_ALERT_SNAPSHOTS,
+    prioritize_loitering: bool = False,
+) -> List[Dict[str, Any]]:
+    """
+    Selects the ordered subset of `events` that can actually be retained in
+    `snapshots`, simulating sequential slot usage and priority evictions so
+    events displaced after earlier items consume capacity/eviction slots do not
+    trigger unnecessary JPEG encoding attempts.
+    """
+    if not isinstance(snapshots, list) or not events:
+        return []
+    cap = max(0, int(max_snapshots))
+    if cap <= 0:
+        return []
+
+    dict_events = [ev for ev in events if isinstance(ev, dict)]
+    ordered_events = (
+        sorted(dict_events, key=get_alert_snapshot_priority, reverse=True)
+        if prioritize_loitering
+        else dict_events
+    )
+
+    simulated = [
+        {
+            "event_type": s.get("event_type"),
+            "frame": s.get("frame"),
+            "track_id": s.get("track_id"),
+            "timestamp": s.get("timestamp"),
+        }
+        if isinstance(s, dict)
+        else {}
+        for s in snapshots
+    ]
+    selected: List[Dict[str, Any]] = []
+    for ev in ordered_events:
+        if not can_store_alert_snapshot(
+            simulated,
+            ev,
+            max_snapshots=cap,
+            prioritize_loitering=prioritize_loitering,
+        ):
+            continue
+        if len(simulated) >= cap:
+            evict_idx = _find_eviction_candidate_index(
+                simulated, get_alert_snapshot_priority(ev)
+            )
+            if evict_idx is None:
+                continue
+            simulated.pop(evict_idx)
+        simulated.append(
+            {
+                "event_type": ev.get("event_type", "ALERT"),
+                "frame": ev.get("frame"),
+                "track_id": ev.get("track_id"),
+                "timestamp": ev.get("timestamp", "00:00"),
+            }
+        )
+        selected.append(ev)
+    return selected
 
 
 def build_snapshot_filename(
@@ -1607,22 +1771,44 @@ def append_alert_snapshot(
     frame_rgb: Optional[np.ndarray],
     max_snapshots: int = MAX_ALERT_SNAPSHOTS,
     jpeg_quality: int = 85,
+    prioritize_loitering: bool = False,
 ) -> bool:
     """
     Stores a JPEG-compressed snapshot associated with an actual alert event,
     enforcing the maximum snapshot cap (default 10) to bound session memory.
+    When prioritize_loitering is True and the buffer is full, an incoming
+    higher-priority event (e.g., LOITERING) evicts the oldest lowest-priority
+    snapshot (e.g., RESTRICTED_ENTRY) only after JPEG encoding succeeds.
     """
     if not isinstance(snapshots, list) or not isinstance(event, dict):
         return False
     cap = max(0, int(max_snapshots))
-    if len(snapshots) >= cap:
+    if cap <= 0:
         return False
+    if not can_store_alert_snapshot(
+        snapshots,
+        event,
+        max_snapshots=cap,
+        prioritize_loitering=prioritize_loitering,
+    ):
+        return False
+
+    evict_idx: Optional[int] = None
+    if len(snapshots) >= cap:
+        evict_idx = _find_eviction_candidate_index(
+            snapshots, get_alert_snapshot_priority(event)
+        )
+        if evict_idx is None:
+            return False
 
     jpeg_data = encode_frame_jpeg(frame_rgb, quality=jpeg_quality)
     if jpeg_data is None:
         return False
 
-    snap_index = len(snapshots) + 1
+    snap_index = _next_snapshot_index(snapshots)
+    if evict_idx is not None:
+        snapshots.pop(evict_idx)
+
     snapshots.append(
         {
             "event_type": event.get("event_type", "ALERT"),

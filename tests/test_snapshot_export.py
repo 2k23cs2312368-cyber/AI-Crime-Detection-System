@@ -29,9 +29,12 @@ from src.utils import (
     append_alert_snapshot,
     build_snapshot_filename,
     build_snapshots_zip,
+    can_store_alert_snapshot,
     encode_frame_jpeg,
+    get_alert_snapshot_priority,
     get_default_polygon_preset,
     jpeg_bytes_to_png_bytes,
+    select_eligible_alert_snapshots,
     sync_uploaded_video_session,
 )
 
@@ -218,6 +221,373 @@ class TestSnapshotAlertCorrespondenceAndSession(unittest.TestCase):
             "download_snapshot_png_",
         ):
             self.assertIn(token, app_src)
+
+    def test_app_wires_loitering_priority_snapshot_retention(self):
+        app_src = (PROJECT_ROOT / "app.py").read_text(encoding="utf-8")
+        for token in (
+            "select_eligible_alert_snapshots(",
+            "can_store_alert_snapshot(",
+            "prioritize_loitering=True",
+        ):
+            self.assertIn(token, app_src)
+
+    def test_multi_event_batch_pre_filtering_avoids_extra_jpeg_encoding(self):
+        from unittest.mock import patch
+        import src.utils as utils_mod
+
+        rgb = np.full((24, 24, 3), 150, dtype=np.uint8)
+        snapshots = []
+        for i in range(1, MAX_ALERT_SNAPSHOTS):
+            append_alert_snapshot(
+                snapshots,
+                {
+                    "event_type": "LOITERING",
+                    "timestamp": f"00:{i:02d}",
+                    "frame": i * 10,
+                    "track_id": i,
+                    "dwell_sec": 15.0,
+                },
+                rgb,
+                prioritize_loitering=True,
+            )
+        append_alert_snapshot(
+            snapshots,
+            {
+                "event_type": "RESTRICTED_ENTRY",
+                "timestamp": "00:10",
+                "frame": 100,
+                "track_id": 10,
+            },
+            rgb,
+            prioritize_loitering=True,
+        )
+
+        # Only 1 eviction slot (track_id=10) remains; L_12 must consume it and exclude R_11, L_13, and dup
+        batch = [
+            {"event_type": "RESTRICTED_ENTRY", "timestamp": "00:25", "frame": 250, "track_id": 11},
+            {"event_type": "LOITERING", "timestamp": "00:25", "frame": 250, "track_id": 12, "dwell_sec": 16.0},
+            {"event_type": "LOITERING", "timestamp": "00:25", "frame": 250, "track_id": 13, "dwell_sec": 17.0},
+            {"event_type": "LOITERING", "timestamp": "00:25", "frame": 250, "track_id": 12, "dwell_sec": 16.0},
+        ]
+        eligible = select_eligible_alert_snapshots(
+            snapshots, batch, max_snapshots=MAX_ALERT_SNAPSHOTS, prioritize_loitering=True
+        )
+        self.assertEqual(len(eligible), 1)
+        self.assertEqual(eligible[0]["track_id"], 12)
+        # Pre-filtering must not mutate the input buffer
+        self.assertEqual(len(snapshots), MAX_ALERT_SNAPSHOTS)
+        self.assertIn(10, [s["track_id"] for s in snapshots])
+
+        with patch.object(
+            utils_mod, "encode_frame_jpeg", wraps=utils_mod.encode_frame_jpeg
+        ) as mock_encode:
+            for ev in eligible:
+                if can_store_alert_snapshot(
+                    snapshots, ev, max_snapshots=MAX_ALERT_SNAPSHOTS, prioritize_loitering=True
+                ):
+                    append_alert_snapshot(
+                        snapshots,
+                        ev,
+                        rgb,
+                        max_snapshots=MAX_ALERT_SNAPSHOTS,
+                        prioritize_loitering=True,
+                    )
+            self.assertEqual(mock_encode.call_count, 1)
+
+        stored_ids = [s["track_id"] for s in snapshots]
+        self.assertEqual(len(stored_ids), MAX_ALERT_SNAPSHOTS)
+        self.assertNotIn(10, stored_ids)
+        self.assertNotIn(11, stored_ids)
+        self.assertNotIn(13, stored_ids)
+        self.assertIn(12, stored_ids)
+
+    def test_loitering_evicts_oldest_restricted_entry_when_full(self):
+        snapshots = []
+        rgb = np.full((32, 32, 3), 120, dtype=np.uint8)
+        for i in range(1, MAX_ALERT_SNAPSHOTS + 1):
+            ev = {
+                "event_type": "RESTRICTED_ENTRY",
+                "timestamp": f"00:{i:02d}",
+                "frame": i * 10,
+                "track_id": i,
+                "confidence": 0.85,
+            }
+            self.assertTrue(
+                append_alert_snapshot(snapshots, ev, rgb, prioritize_loitering=True)
+            )
+
+        loitering_ev = {
+            "event_type": "LOITERING",
+            "timestamp": "00:30",
+            "frame": 300,
+            "track_id": 99,
+            "dwell_sec": 15.0,
+            "confidence": 0.92,
+        }
+        self.assertTrue(
+            can_store_alert_snapshot(snapshots, loitering_ev, prioritize_loitering=True)
+        )
+        self.assertTrue(
+            append_alert_snapshot(snapshots, loitering_ev, rgb, prioritize_loitering=True)
+        )
+        self.assertEqual(len(snapshots), MAX_ALERT_SNAPSHOTS)
+        stored_types = [s["event_type"] for s in snapshots]
+        stored_ids = [s["track_id"] for s in snapshots]
+        self.assertEqual(stored_types.count("LOITERING"), 1)
+        self.assertEqual(stored_types.count("RESTRICTED_ENTRY"), MAX_ALERT_SNAPSHOTS - 1)
+        self.assertNotIn(1, stored_ids)
+        self.assertIn(2, stored_ids)
+        self.assertIn(99, stored_ids)
+        self.assertTrue(snapshots[-1]["filename"].startswith("11_loitering_"))
+
+    def test_full_loitering_buffer_rejects_extra_alerts_without_eviction(self):
+        snapshots = []
+        rgb = np.full((24, 24, 3), 90, dtype=np.uint8)
+        for i in range(1, MAX_ALERT_SNAPSHOTS + 1):
+            ev = {
+                "event_type": "LOITERING",
+                "timestamp": f"01:{i:02d}",
+                "frame": i * 20,
+                "track_id": i,
+                "dwell_sec": 16.0,
+            }
+            self.assertTrue(
+                append_alert_snapshot(snapshots, ev, rgb, prioritize_loitering=True)
+            )
+
+        extra_restricted = {
+            "event_type": "RESTRICTED_ENTRY",
+            "timestamp": "02:00",
+            "frame": 900,
+            "track_id": 50,
+        }
+        extra_loitering = {
+            "event_type": "LOITERING",
+            "timestamp": "02:05",
+            "frame": 950,
+            "track_id": 51,
+            "dwell_sec": 18.0,
+        }
+        self.assertFalse(
+            can_store_alert_snapshot(snapshots, extra_restricted, prioritize_loitering=True)
+        )
+        self.assertFalse(
+            append_alert_snapshot(snapshots, extra_restricted, rgb, prioritize_loitering=True)
+        )
+        self.assertFalse(
+            can_store_alert_snapshot(snapshots, extra_loitering, prioritize_loitering=True)
+        )
+        self.assertFalse(
+            append_alert_snapshot(snapshots, extra_loitering, rgb, prioritize_loitering=True)
+        )
+        self.assertEqual([s["track_id"] for s in snapshots], list(range(1, MAX_ALERT_SNAPSHOTS + 1)))
+
+    def test_invalid_frame_never_evicts_existing_snapshot(self):
+        snapshots = []
+        rgb = np.full((24, 24, 3), 60, dtype=np.uint8)
+        for i in range(1, MAX_ALERT_SNAPSHOTS + 1):
+            ev = {
+                "event_type": "RESTRICTED_ENTRY",
+                "timestamp": f"00:{i:02d}",
+                "frame": i,
+                "track_id": i,
+            }
+            self.assertTrue(
+                append_alert_snapshot(snapshots, ev, rgb, prioritize_loitering=True)
+            )
+
+        loitering_ev = {
+            "event_type": "LOITERING",
+            "timestamp": "00:50",
+            "frame": 500,
+            "track_id": 77,
+            "dwell_sec": 20.0,
+        }
+        self.assertFalse(
+            append_alert_snapshot(snapshots, loitering_ev, None, prioritize_loitering=True)
+        )
+        self.assertFalse(
+            append_alert_snapshot(
+                snapshots,
+                loitering_ev,
+                np.zeros((0, 0, 3), dtype=np.uint8),
+                prioritize_loitering=True,
+            )
+        )
+        self.assertEqual(len(snapshots), MAX_ALERT_SNAPSHOTS)
+        self.assertEqual(snapshots[0]["track_id"], 1)
+        self.assertTrue(all(s["event_type"] == "RESTRICTED_ENTRY" for s in snapshots))
+
+    def test_mixed_frame_events_prioritize_loitering_over_restricted(self):
+        snapshots = []
+        rgb = np.full((24, 24, 3), 140, dtype=np.uint8)
+        for i in range(1, MAX_ALERT_SNAPSHOTS):
+            append_alert_snapshot(
+                snapshots,
+                {
+                    "event_type": "RESTRICTED_ENTRY",
+                    "timestamp": f"00:{i:02d}",
+                    "frame": i,
+                    "track_id": i,
+                },
+                rgb,
+                prioritize_loitering=True,
+            )
+
+        frame_events = [
+            {"event_type": "RESTRICTED_ENTRY", "timestamp": "00:20", "frame": 200, "track_id": 10},
+            {"event_type": "LOITERING", "timestamp": "00:20", "frame": 200, "track_id": 11, "dwell_sec": 15.0},
+            {"event_type": "LOITERING", "timestamp": "00:20", "frame": 200, "track_id": 12, "dwell_sec": 16.0},
+        ]
+        ordered = sorted(frame_events, key=get_alert_snapshot_priority, reverse=True)
+        for ev in ordered:
+            append_alert_snapshot(snapshots, ev, rgb, prioritize_loitering=True)
+
+        self.assertEqual(len(snapshots), MAX_ALERT_SNAPSHOTS)
+        loitering_ids = [s["track_id"] for s in snapshots if s["event_type"] == "LOITERING"]
+        self.assertEqual(loitering_ids, [11, 12])
+        self.assertNotIn(10, [s["track_id"] for s in snapshots])
+        self.assertNotIn(1, [s["track_id"] for s in snapshots])
+
+    def test_duplicate_alerts_empty_and_zero_cap_edge_cases(self):
+        rgb = np.full((24, 24, 3), 100, dtype=np.uint8)
+        snapshots = []
+        ev = {
+            "event_type": "LOITERING",
+            "timestamp": "00:15",
+            "frame": 150,
+            "track_id": 5,
+            "dwell_sec": 15.2,
+        }
+        self.assertTrue(append_alert_snapshot(snapshots, ev, rgb, prioritize_loitering=True))
+        self.assertFalse(can_store_alert_snapshot(snapshots, ev, prioritize_loitering=True))
+        self.assertFalse(append_alert_snapshot(snapshots, ev, rgb, prioritize_loitering=True))
+        self.assertEqual(len(snapshots), 1)
+
+        # Same track_id on a different frame or different alert type is allowed
+        ev_later = dict(ev, frame=300, timestamp="00:30")
+        ev_entry = dict(ev, event_type="RESTRICTED_ENTRY")
+        self.assertTrue(append_alert_snapshot(snapshots, ev_later, rgb, prioritize_loitering=True))
+        self.assertTrue(append_alert_snapshot(snapshots, ev_entry, rgb, prioritize_loitering=True))
+        self.assertEqual(len(snapshots), 3)
+
+        # Zero cap and invalid container/event handling
+        empty_snaps = []
+        self.assertFalse(
+            append_alert_snapshot(empty_snaps, ev, rgb, max_snapshots=0, prioritize_loitering=True)
+        )
+        self.assertFalse(append_alert_snapshot(None, ev, rgb, prioritize_loitering=True))
+        self.assertFalse(append_alert_snapshot(empty_snaps, None, rgb, prioritize_loitering=True))
+        self.assertEqual(empty_snaps, [])
+
+    def test_prioritize_loitering_false_preserves_backward_compatibility(self):
+        snapshots = []
+        rgb = np.full((24, 24, 3), 80, dtype=np.uint8)
+        for i in range(1, MAX_ALERT_SNAPSHOTS + 1):
+            self.assertTrue(
+                append_alert_snapshot(
+                    snapshots,
+                    {"event_type": "RESTRICTED_ENTRY", "frame": i, "track_id": i},
+                    rgb,
+                )
+            )
+        loitering_ev = {
+            "event_type": "LOITERING",
+            "frame": 999,
+            "track_id": 99,
+            "dwell_sec": 25.0,
+        }
+        self.assertFalse(append_alert_snapshot(snapshots, loitering_ev, rgb))
+        self.assertEqual(len(snapshots), MAX_ALERT_SNAPSHOTS)
+        self.assertTrue(all(s["event_type"] == "RESTRICTED_ENTRY" for s in snapshots))
+
+    def test_post_eviction_zip_export_has_unique_valid_pngs(self):
+        import io
+        import zipfile
+
+        snapshots = []
+        rgb = np.full((24, 24, 3), 180, dtype=np.uint8)
+        for i in range(1, MAX_ALERT_SNAPSHOTS + 1):
+            append_alert_snapshot(
+                snapshots,
+                {"event_type": "RESTRICTED_ENTRY", "timestamp": f"00:{i:02d}", "frame": i, "track_id": i},
+                rgb,
+                prioritize_loitering=True,
+            )
+        for j in (101, 102):
+            append_alert_snapshot(
+                snapshots,
+                {
+                    "event_type": "LOITERING",
+                    "timestamp": f"01:{j - 100:02d}",
+                    "frame": j * 10,
+                    "track_id": j,
+                    "dwell_sec": 17.5,
+                },
+                rgb,
+                prioritize_loitering=True,
+            )
+
+        zip_bytes = build_snapshots_zip(snapshots)
+        with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+            names = zf.namelist()
+            self.assertEqual(len(names), MAX_ALERT_SNAPSHOTS)
+            self.assertEqual(len(set(names)), MAX_ALERT_SNAPSHOTS)
+            self.assertEqual(sum("loitering" in n for n in names), 2)
+            for name in names:
+                self.assertTrue(zf.read(name).startswith(b"\x89PNG\r\n\x1a\n"))
+
+    def test_tracker_integration_retains_loitering_after_ten_entries(self):
+        tracker = RestrictedAreaTracker(
+            polygon=[(0, 0), (400, 0), (400, 400), (0, 400)],
+            loitering_time_seconds=3.0,
+        )
+        fps = 1.0
+        rgb = np.full((48, 48, 3), 210, dtype=np.uint8)
+        snapshots = []
+
+        # Frame 0: 10 distinct tracks enter simultaneously -> fills all 10 slots with RESTRICTED_ENTRY
+        dets_f0 = [
+            {
+                "label": "person",
+                "confidence": 0.9,
+                "box": [20.0 + i * 30, 20.0, 40.0 + i * 30, 80.0],
+                "track_id": i + 1,
+            }
+            for i in range(MAX_ALERT_SNAPSHOTS)
+        ]
+        new_alerts, _, _ = tracker.update(dets_f0, frame_idx=0, fps=fps)
+        loiter_alerts = tracker.new_loitering_alerts
+        self.assertEqual(len(new_alerts), MAX_ALERT_SNAPSHOTS)
+        self.assertEqual(loiter_alerts, [])
+        for ev in sorted(
+            list(new_alerts) + list(loiter_alerts),
+            key=get_alert_snapshot_priority,
+            reverse=True,
+        ):
+            if can_store_alert_snapshot(snapshots, ev, prioritize_loitering=True):
+                append_alert_snapshot(snapshots, ev, rgb, prioritize_loitering=True)
+        self.assertEqual(len(snapshots), MAX_ALERT_SNAPSHOTS)
+
+        # Track 1 continues dwelling at t=3.0s (frame 3) -> emits LOITERING
+        loiter_det = [
+            {"label": "person", "confidence": 0.9, "box": [20.0, 20.0, 40.0, 80.0], "track_id": 1}
+        ]
+        for f_idx in (1, 2, 3):
+            new_alerts, _, _ = tracker.update(loiter_det, frame_idx=f_idx, fps=fps)
+            loiter_alerts = tracker.new_loitering_alerts
+            for ev in sorted(
+                list(new_alerts) + list(loiter_alerts),
+                key=get_alert_snapshot_priority,
+                reverse=True,
+            ):
+                if can_store_alert_snapshot(snapshots, ev, prioritize_loitering=True):
+                    append_alert_snapshot(snapshots, ev, rgb, prioritize_loitering=True)
+
+        self.assertEqual(len(snapshots), MAX_ALERT_SNAPSHOTS)
+        loitering_snaps = [s for s in snapshots if s["event_type"] == "LOITERING"]
+        self.assertEqual(len(loitering_snaps), 1)
+        self.assertEqual(loitering_snaps[0]["track_id"], 1)
 
 
 if __name__ == "__main__":
